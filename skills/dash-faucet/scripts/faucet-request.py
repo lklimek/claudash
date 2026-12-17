@@ -159,9 +159,12 @@ def num(v):
 def load_key(env=None, path=None):
     """Configured API key (env beats file; empty env = unset) or None. A bad key is Fail(2) with a fixed message."""
     key = (os.environ if env is None else env).get("DASH_FAUCET_KEY") or None
-    if key is None:
+    if key is None and os.name == "posix":  # the key file is POSIX-only (O_NOFOLLOW, geteuid)
         try:  # O_NOFOLLOW rejects a symlink, O_NONBLOCK keeps a FIFO from hanging; checks run on the opened fd
-            fd = os.open(path or KEYFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                fd = os.open(path or KEYFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return None  # only a missing file means "no key"
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.geteuid():
@@ -169,10 +172,10 @@ def load_key(env=None, path=None):
                 key = os.read(fd, 256).decode("utf-8", "replace").removesuffix("\n")
             finally:
                 os.close(fd)
-        except FileNotFoundError:
-            return None
         except OSError:
             raise Fail(2, "API key file is unreadable or a symlink; fix it; nothing sent") from None
+    if key is None:
+        return None
     if not KEY.fullmatch(key):
         raise Fail(2, "configured API key is empty, multi-line or not dfk_ + 43 chars; fix it, no CAP fallback; nothing sent")
     return key
@@ -230,8 +233,9 @@ def classify(r, keyed=False):
         return 0, "dry-run (nothing sent)", info
     txid = b.get("txid")
     if isinstance(txid, str) and HEX64.fullmatch(txid):
-        kid = str(b.get("keyId"))  # public key id: a strict pattern, and never a piece of the key itself
-        if keyed and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kid) and not any(keyed[i:i + 8] in kid for i in range(len(keyed) - 7)):
+        kid = b.get("keyId")  # public key id: a strict pattern, and never a piece of the key itself
+        if keyed and isinstance(kid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kid) \
+                and not any(keyed[i:i + 8] in kid for i in range(len(keyed) - 7)):
             info["keyId"] = kid
         replay = b.get("replay") is True and not keyed  # keyed payouts always pay again
         return 0, "replay: earlier payout returned" if replay else "sent", {**info, "txid": txid}
@@ -495,6 +499,11 @@ def _selftest_keyed():
         os.symlink(f, f + ".lnk")
         assert fails(2, load_key, {}, f + ".lnk") and fails(2, load_key, {"DASH_FAUCET_KEY": key[:-1]}, f)
         assert fails(2, load_key, {}, d)
+        write(key)
+        with mock.patch.object(os, "fstat", side_effect=FileNotFoundError):  # only a missing file means "no key"
+            assert fails(2, load_key, {}, f)
+        with mock.patch.object(os, "name", "nt"):  # the key file is POSIX-only
+            assert load_key({}, f) is None and load_key({"DASH_FAUCET_KEY": key}, f) == key
         os.remove(f)
         os.mkfifo(f, 0o600)  # must be rejected without blocking
         assert fails(2, load_key, {}, f)
@@ -506,9 +515,15 @@ def _selftest_keyed():
         assert log == [("GET", "/api/status", None), ("POST", "/api/core-faucet", {"address": addr, "amount": 250})]
         assert keys == [None, key] and keyed(ok)[1][-1][2] == {"address": addr}
         assert keyed(ok, amount="5")[0][0] == 0 and keyed(ok, dry_run=True)[1] == log[:1]
-        for resp in (Resp(500, {"error": "x"}, "", None), Resp(503, None, "<html>", "30"), Net("timeout")):
-            assert keyed(resp)[0][0] == 4, resp
-        for resp in (Resp(401, {"error": "unknown key"}, "", None), Resp(401, None, "denied", None), Resp(400, {"error": "x"}, "", None)):
+        for resp in (Resp(500, {"error": "x"}, "", None), Resp(503, None, "<html>", "30"), Net("timeout"), Resp(400, {"txid": txid}, "", None)):
+            (code, *_), log, _ = keyed(resp)
+            assert code == 4 and [m for m, *_ in log].count("POST") == 1, resp
+        for kid in ({}, {"keyId": 42}, {"keyId": True}, {"keyId": "a b"}, {"keyId": "k" * 65}, {"keyId": key[3:15]}):
+            assert "keyId" not in keyed(Resp(200, {"txid": txid, **kid}, "", None))[0][2], kid
+        assert "retryAfter" not in keyed(Resp(429, {"retryAfter": "1234567890"}, "", None))[0][2]
+        assert any(isinstance(h, _NoRedirect) for h in OPENER.handlers) and _NoRedirect().redirect_request(urllib.request.Request(FAUCET), None, 302, "", {}, FAUCET) is None
+        for resp in (Resp(401, {"error": "unknown key"}, "", None), Resp(401, None, "denied", None), Resp(400, {"error": "x"}, "", None),
+                     Resp(403, None, "denied", None)):
             (code, outcome, info), log, _ = keyed(resp)
             assert code == 3 and not any("/cap/" in p for _, p, _ in log), resp
         assert "replace it via the key portal" in keyed(Resp(401, {}, "", None))[0][1]
@@ -575,7 +590,7 @@ def _selftest_keyed():
                 assert code == want and f'"exit": {want}' in text and '"auth": "api-key"' in text, (want, text)
                 assert not any(key[i:i + 12] in text for i in range(len(key) - 11)), (payout, text)
         code, text, log = cli([addr], {"DASH_FAUCET_KEY": "dfk_bad"}, ok)
-        assert code == 2 and not log and "dfk_bad" not in text
+        assert code == 2 and not log and "dfk_bad" not in text and f'"address": "{addr}"' in text
         code, text, log = cli([addr], {"DASH_FAUCET_KEY": ""}, ok, os.path.join(d, "none"))
         assert code == 0 and '"auth": "cap"' in text and [p for _, p, _ in log][1:3] == ["/cap/v1/challenge", "/cap/v1/redeem"]
 
