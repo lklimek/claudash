@@ -6,6 +6,8 @@ Use `POST https://faucet.thepasta.org/api/core-faucet` with `Authorization: Bear
 
 Users with a `@dash.org` account can sign in at [the key portal](https://faucet.dashhq.org/keys) to create a `trusted` key. Admins can issue service or `mn` keys. The plaintext is shown once. Let the user complete sign-in/key creation; never ask them to paste the key into chat.
 
+`scripts/faucet-request.py` already does all of this: it uses a configured key by default (exit `2` on a bad key, no CAP fallback), sends one payout POST with `Authorization: Bearer`, redacts the key from all output, and maps results to exit codes (5xx or network error = `4`, `401`/`400`/`429` = `3`). Pass `--amount` only for a `trusted` key; for `mn` omit it. The curl below is the manual reference.
+
 Read the key from `DASH_FAUCET_KEY` (preferred for CI secrets), otherwise `~/.config/dash-faucet/api-key` (one `dfk_…` line, mode `0600`). Never print, log, commit or include it in command arguments, URLs, PRs or issues. Disable shell tracing and curl verbosity; do not follow redirects or forward the key to the legacy fallback. A missing/unreadable key file or malformed configured key is an error; stop rather than silently changing authentication.
 
 ## Choose the amount
