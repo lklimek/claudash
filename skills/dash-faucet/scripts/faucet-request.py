@@ -76,9 +76,8 @@ def clean(value, limit=200):
 
 
 def fetch(method, url, body=None, timeout=STEP_SECONDS, key=None):
-    """key: API key for the Authorization header; scrubbed from everything returned or raised."""
+    """key: API key for the Authorization header (a keyed answer is never printed as free text, see classify)."""
     headers = {"User-Agent": UA, "Accept": "application/json"}
-    scrub = (lambda t: t.replace(key, "[redacted]")) if key else str
     if key:
         headers["Authorization"] = "Bearer " + key
     data = None
@@ -93,9 +92,7 @@ def fetch(method, url, body=None, timeout=STEP_SECONDS, key=None):
         with resp:
             status, retry, raw = resp.getcode(), resp.headers.get("Retry-After"), resp.read(MAX_BYTES + 1)
     except (OSError, http.client.HTTPException) as e:
-        raise Net(scrub(f"{type(e).__name__}: {e}")) from None
-    if key:
-        raw, retry = raw.replace(key.encode(), b"[redacted]"), scrub(retry or "") or None
+        raise Net(f"{type(e).__name__}: {e}") from None
     try:
         parsed = json.loads(raw) if len(raw) <= MAX_BYTES else None
     except ValueError:
@@ -163,19 +160,19 @@ def load_key(env=None, path=None):
     """Configured API key (env beats file; empty env = unset) or None. A bad key is Fail(2) with a fixed message."""
     key = (os.environ if env is None else env).get("DASH_FAUCET_KEY") or None
     if key is None:
-        try:  # O_NOFOLLOW rejects a symlinked key file; mode/owner are checked on the opened fd
+        try:  # O_NOFOLLOW rejects a symlink, O_NONBLOCK keeps a FIFO from hanging; checks run on the opened fd
             fd = os.open(path or KEYFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.geteuid():
+                    raise Fail(2, "API key file must be a regular file owned by you with mode 0600; nothing sent")
+                key = os.read(fd, 256).decode("utf-8", "replace").removesuffix("\n")
+            finally:
+                os.close(fd)
         except FileNotFoundError:
             return None
         except OSError:
             raise Fail(2, "API key file is unreadable or a symlink; fix it; nothing sent") from None
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.geteuid():
-                raise Fail(2, "API key file must be a regular file owned by you with mode 0600; nothing sent")
-            key = os.read(fd, 256).decode("utf-8", "replace").removesuffix("\n")
-        finally:
-            os.close(fd)
     if not KEY.fullmatch(key):
         raise Fail(2, "configured API key is empty, multi-line or not dfk_ + 43 chars; fix it, no CAP fallback; nothing sent")
     return key
@@ -195,17 +192,24 @@ def cap_base(url):
     return url if url.endswith("/") else url + "/"
 
 
-def retries(r):
-    """Retry-After header and JSON retryAfter values, escaped (never auto-retried)."""
+def retries(r, keyed=False):
+    """Retry-After header and JSON retryAfter values, escaped (never auto-retried); keyed: integer seconds only."""
     b = r.body or {}
     detail = b.get("detail") if isinstance(b.get("detail"), dict) else {}
     vals = [v for v in (r.retry, b.get("retryAfter"), detail.get("retryAfter")) if v not in (None, "")]
+    if keyed:
+        secs = [int(v) for v in vals if re.fullmatch(r"[0-9]{1,9}", str(v))]
+        return {"retryAfter": secs} if secs else {}
     return {"retryAfter": [clean(v, 40) for v in vals]} if vals else {}
 
 
 def classify(r, keyed=False):
-    """Payout answer -> (exit code, outcome, info). Only a complete 200 with a txid counts as sent."""
-    b, info = r.body, {"http": r.status, **retries(r)}
+    """Payout answer -> (exit code, outcome, info). Only a complete 200 with a txid counts as sent.
+
+    keyed: the API key; answers use fixed messages and validated fields only, never server-provided text."""
+    b, info = r.body, {"http": r.status, **retries(r, keyed)}
+    if keyed and r.status == 401:
+        return 3, "faucet rejected the API key (HTTP 401): replace it via the key portal, never fall back to CAPTCHA; nothing sent", info
     if keyed and b is None and 400 <= r.status < 500:
         b = {}  # a keyed 4xx is a refusal even without JSON
     if (b is None or "broadcast could not be confirmed" in r.text.lower() or "txid" in b and r.status != 200
@@ -216,8 +220,9 @@ def classify(r, keyed=False):
         flags = [k for k in ("requiresHardCaptcha", "requiresTurnstile", "requiresSignIn") if b.get(k) or detail.get(k)]
         why = b.get("error") or detail.get("error") or "no error text"
         info["flags"] = flags
-        hint = "; replace the API key via the key portal, never fall back to CAPTCHA" if keyed and r.status == 401 else ""
-        return 3, f"faucet refused (HTTP {r.status}): {clean(why)}{hint}; nothing sent", info
+        if keyed:
+            return 3, f"faucet refused the keyed request (HTTP {r.status}); nothing sent", info
+        return 3, f"faucet refused (HTTP {r.status}): {clean(why)}; nothing sent", info
     paid = num(b.get("amount"))
     if paid is not None:
         info["amount"] = b["amount"]  # what the faucet reports, which can differ from the requested amount
@@ -225,8 +230,9 @@ def classify(r, keyed=False):
         return 0, "dry-run (nothing sent)", info
     txid = b.get("txid")
     if isinstance(txid, str) and HEX64.fullmatch(txid):
-        if keyed and isinstance(b.get("keyId"), str):
-            info["keyId"] = b["keyId"][:64]
+        kid = str(b.get("keyId"))  # public key id: a strict pattern, and never a piece of the key itself
+        if keyed and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kid) and not any(keyed[i:i + 8] in kid for i in range(len(keyed) - 7)):
+            info["keyId"] = kid
         replay = b.get("replay") is True and not keyed  # keyed payouts always pay again
         return 0, "replay: earlier payout returned" if replay else "sent", {**info, "txid": txid}
     return 4, UNKNOWN, info
@@ -284,13 +290,16 @@ def run(address, amount_text, dry_run, call=fetch, key=None):
         body["capToken"] = cap
 
     # From here on the POST may have been processed: never retry, whatever happens.
+    sent = {"address": address, "auth": out["auth"], **({"requested_amount": body["amount"]} if "amount" in body else {})}
     try:
-        r = call("POST", FAUCET + "/api/core-faucet", body, PAYOUT_SECONDS, key=key)
+        code, outcome, info = classify(call("POST", FAUCET + "/api/core-faucet", body, PAYOUT_SECONDS, key=key), key)
     except Net as e:
-        return 4, UNKNOWN, {"error": clean(e)}
-    code, outcome, info = classify(r, bool(key))
-    sent = {"requested_amount": body["amount"]} if "amount" in body else {}
-    return code, outcome, {"address": address, "auth": out["auth"], **sent, **info}
+        return 4, UNKNOWN, {**sent, **({} if key else {"error": clean(e)})}
+    except Exception:  # keyed: never print an exception (it could carry the request)
+        if not key:
+            raise
+        return 4, UNKNOWN, sent
+    return code, outcome, {**sent, **info}
 
 
 def main(argv=None, call=fetch):
@@ -306,11 +315,21 @@ def main(argv=None, call=fetch):
         return 0
     if not a.address:
         ap.error("ADDRESS is required")
+    key = auth = None
     try:
-        code, outcome, info = run(a.address, a.amount, a.dry_run, call, load_key())
+        key = load_key()
+        auth = "api-key" if key else "cap"
+        code, outcome, info = run(a.address, a.amount, a.dry_run, call, key)
     except Fail as f:
         code, outcome, info = f.code, f.msg, f.info
-    print(json.dumps({"exit": code, "outcome": outcome, **info}))
+    except Exception:  # keyed: the payout stage is handled in run(); anything here happened before the POST
+        if not key:
+            raise
+        code, outcome, info = 2, "unexpected local error before the payout; nothing sent", {}
+    line = json.dumps({"exit": code, "outcome": outcome, "address": a.address, **({"auth": auth} if auth else {}), **info})
+    if key:  # last line of defence, applied to exactly what is printed
+        line, outcome = line.replace(key, "[redacted]"), outcome.replace(key, "[redacted]")
+    print(line)
     if code:
         print(outcome, file=sys.stderr)
     return code
@@ -452,6 +471,8 @@ def _selftest_keyed():
         f = os.path.join(d, "api-key")
 
         def write(text, mode=0o600):
+            if os.path.lexists(f):
+                os.remove(f)
             with open(f, "w") as fh:
                 fh.write(text)
             os.chmod(f, mode)
@@ -461,7 +482,8 @@ def _selftest_keyed():
         assert load_key({}, f) == key and load_key({"DASH_FAUCET_KEY": ""}, f) == key
         assert load_key({"DASH_FAUCET_KEY": key2}, f) == key2
         bad = [(key[:-1], 0o600), ("", 0o600), (key + "\n" + key + "\n", 0o600), (key, 0o644), (key, 0o640),
-               ("dfk_" + "!" * 43, 0o600), ("\xff", 0o600)]
+               ("dfk_" + "!" * 43, 0o600), ("\xff", 0o600), (key + "A", 0o600), (key + "\r\n", 0o600),
+               (key + " \n", 0o600), (key, 0o400), (key, 0o700), (key, 0o4600)]
         for text, mode in bad:
             write(text, mode)
             try:
@@ -473,6 +495,10 @@ def _selftest_keyed():
         os.symlink(f, f + ".lnk")
         assert fails(2, load_key, {}, f + ".lnk") and fails(2, load_key, {"DASH_FAUCET_KEY": key[:-1]}, f)
         assert fails(2, load_key, {}, d)
+        os.remove(f)
+        os.mkfifo(f, 0o600)  # must be rejected without blocking
+        assert fails(2, load_key, {}, f)
+        write(key)
 
         ok = Resp(200, {"txid": txid, "keyId": "k1", "replay": True}, "", None)
         (code, outcome, info), log, keys = keyed(ok, amount="250")
@@ -485,7 +511,11 @@ def _selftest_keyed():
         for resp in (Resp(401, {"error": "unknown key"}, "", None), Resp(401, None, "denied", None), Resp(400, {"error": "x"}, "", None)):
             (code, outcome, info), log, _ = keyed(resp)
             assert code == 3 and not any("/cap/" in p for _, p, _ in log), resp
-        assert "replace the API key" in keyed(Resp(401, {}, "", None))[0][1]
+        assert "replace it via the key portal" in keyed(Resp(401, {}, "", None))[0][1]
+        assert keyed(Resp(401, {"txid": None}, "", None))[0][0] == 3
+        assert keyed(Resp(429, {"retryAfter": "60 <x>", "detail": {"retryAfter": 7}}, "", "1e9"))[0][2]["retryAfter"] == [7]
+        for apikeys in ("true", 1, None):
+            assert fails(2, keyed, ok, status={**st, "apiKeysEnabled": apikeys}), apikeys
         assert keyed(Resp(429, {"error": "x"}, "", "30"))[0][0] == 3
         assert fails(2, keyed, ok, status={"status": "ok", "network": "testnet"})
         info = run(addr, None, False, _canned(Resp(200, {"txid": txid}, "", None), []))[2]
@@ -498,29 +528,52 @@ def _selftest_keyed():
             fetch("GET", FAUCET + "/api/status")
         assert (seen[0].get_method(), seen[0].full_url) == ("POST", FAUCET + "/api/core-faucet")
         assert seen[0].get_header("Authorization") == "Bearer " + key and json.loads(seen[0].data) == {"address": addr}
-        assert not seen[1].has_header("Authorization") and key not in repr((r, classify(r, True)))
+        assert not seen[1].has_header("Authorization") and key not in repr(classify(r, key))
 
-        def down(req, timeout=None):
-            raise urllib.error.URLError("refused " + key)
-
-        with mock.patch.object(OPENER, "open", down):
-            try:
-                fetch("POST", FAUCET, {}, key=key)
-            except Net as e:
-                assert key not in str(e)
-
-        def cli(argv, env, call, path=f):
+        def cli(argv, env, resp=None, path=f):  # resp None: the real fetch (opener mocked by the caller)
             out, err, log = io.StringIO(), io.StringIO(), []
             with mock.patch.dict(os.environ, env), mock.patch.dict(globals(), KEYFILE=path), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = main(argv, _canned(call, log, st))
+                code = main(argv, fetch if resp is None else _canned(resp, log, st))
             return code, out.getvalue() + err.getvalue(), log
 
         env = {"DASH_FAUCET_KEY": key}
         code, text, log = cli([addr], env, ok)
         assert code == 0 and key not in text and '"auth": "api-key"' in text and log[-1][1] == "/api/core-faucet"
         code, text, log = cli([addr], env, Resp(400, {"error": "bad"}, "", None))
-        assert code == 3 and key not in text
+        assert code == 3 and key not in text and "bad" not in text
+        for exc in (RuntimeError("boom " + key), RuntimeError):  # payout stage: exit 4, fixed text
+            code, text, log = cli([addr], env, exc if exc is not RuntimeError else RuntimeError("x"))
+            assert code == 4 and key not in text and "boom" not in text and '"auth": "api-key"' in text, text
+        with mock.patch.dict(globals(), valid_address=lambda a: 1 / 0):  # before the payout: exit 2
+            code, text, log = cli([addr], env, ok)
+        assert code == 2 and "division" not in text and '"auth": "api-key"' in text and not log, text
+        with mock.patch.dict(globals(), run=lambda *a, **k: (3, "bad " + key, {"keyId": key})):  # output boundary
+            code, text, log = cli([addr], env, ok)
+        assert key not in text and text.count("[redacted]") == 3, text
+
+        # Echoes of the key (whole, JSON-escaped, partial) in every server-controlled field never reach the output.
+        esc = lambda t: "".join("\\u%04x" % ord(c) for c in t)
+        err_t = '{"error":"x %s","detail":{"error":"x %s","message":"%s"},"keyId":"%s","retryAfter":"%s"}'
+        ok_t = '{"txid":"' + txid + '","keyId":"%s","error":"%s","amount":1}'
+        cur = []
+
+        def opener(req, timeout=None):
+            if req.full_url.endswith("/api/status"):
+                return _Reply(200, json.dumps(st).encode())
+            if isinstance(cur[0], Exception):
+                raise cur[0]
+            return _Reply(cur[0][0], cur[0][1].encode(), cur[0][2])
+
+        for form in (key, esc(key), key[-20:], key[:20]):
+            for want, payout in ((3, (400, err_t % ((form,) * 5), form)), (3, (401, err_t % ((form,) * 5), form)),
+                                 (3, (429, err_t % ((form,) * 5), form)), (4, (500, err_t % ((form,) * 5), form)),
+                                 (0, (200, ok_t % (form, form), form)), (4, urllib.error.URLError("x " + form))):
+                cur[:] = [payout]
+                with mock.patch.object(OPENER, "open", opener):
+                    code, text, log = cli([addr], env)
+                assert code == want and f'"exit": {want}' in text and '"auth": "api-key"' in text, (want, text)
+                assert not any(key[i:i + 12] in text for i in range(len(key) - 11)), (payout, text)
         code, text, log = cli([addr], {"DASH_FAUCET_KEY": "dfk_bad"}, ok)
         assert code == 2 and not log and "dfk_bad" not in text
         code, text, log = cli([addr], {"DASH_FAUCET_KEY": ""}, ok, os.path.join(d, "none"))
