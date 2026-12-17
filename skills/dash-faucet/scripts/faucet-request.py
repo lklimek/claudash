@@ -4,7 +4,7 @@
 usage: python3 -I faucet-request.py ADDRESS [--amount DASH] [--dry-run]
        python3 -I faucet-request.py --selftest
 
-Exit codes: 0 sent, replay or faucet dry run; 2 local or preflight problem (nothing sent);
+Exit codes: 0 sent, replay, faucet dry run or local --dry-run preflight (see outcome); 2 local or preflight problem (nothing sent);
 3 faucet refused with a clear answer (nothing sent); 4 payout outcome unknown, possibly sent:
 NEVER retry, check the address on an explorer. One JSON summary goes to stdout.
 The payout POST is made once: no retries, no redirects, no API keys.
