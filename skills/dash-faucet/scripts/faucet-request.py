@@ -178,11 +178,14 @@ def classify(r):
         why = b.get("error") or detail.get("error") or "no error text"
         info["flags"] = flags
         return 3, f"faucet refused (HTTP {r.status}): {clean(why)}; nothing sent", info
+    paid = num(b.get("amount"))
+    if paid is not None:
+        info["amount"] = b["amount"]  # what the faucet reports, which can differ from the requested amount
+    if b.get("dryRun") is True:  # a dry run can carry a txid but broadcasts nothing
+        return 0, "dry-run (nothing sent)", info
     txid = b.get("txid")
     if isinstance(txid, str) and HEX64.fullmatch(txid):
         return 0, "replay: earlier payout returned" if b.get("replay") is True else "sent", {**info, "txid": txid}
-    if b.get("dryRun") is True and "txid" not in b:
-        return 0, "faucet dry run: nothing sent", info
     return 4, UNKNOWN, info
 
 
@@ -239,7 +242,8 @@ def run(address, amount_text, dry_run, call=fetch):
     except Net as e:
         return 4, UNKNOWN, {"error": clean(e)}
     code, outcome, info = classify(r)
-    return code, outcome, {k: v for k, v in {**out, **info}.items() if k != "capToken"}
+    sent = {"address": address, **({"requested_amount": out["amount"]} if "amount" in out else {})}
+    return code, outcome, {**sent, **info}
 
 
 def main(argv=None, call=fetch):
@@ -345,7 +349,7 @@ def _selftest_cases():
     ok = Resp(200, {"txid": txid}, "", None)
     cases = [
         (ok, 0), (Resp(200, {"txid": txid, "replay": True}, "", None), 0),
-        (Resp(200, {"dryRun": True}, "", None), 0), (Resp(200, {"txid": "xyz"}, "", None), 4),
+        (Resp(200, {"dryRun": True}, "", None), 0), (Resp(200, {"txid": txid, "dryRun": True}, "", None), 0), (Resp(200, {"txid": "xyz"}, "", None), 4),
         (Resp(200, {}, "", None), 4), (Resp(200, None, "<html>", None), 4),
         (Resp(500, {"error": "x"}, "", None), 4), (Resp(503, {"error": "x"}, "", None), 4),
         (Resp(302, None, "", None), 4), (Resp(429, {"error": "slow", "retryAfter": 60}, "", "60"), 3),
@@ -355,12 +359,17 @@ def _selftest_cases():
     ]
     for resp, want in cases:
         assert classify(resp)[0] == want, (resp, want)
+    dry = classify(Resp(200, {"txid": txid, "dryRun": True}, "", None))
+    assert dry[1] == "dry-run (nothing sent)" and "txid" not in dry[2]
     assert classify(Resp(429, {"error": "x\n\x1b[31m" + "y" * 500, "requiresHardCaptcha": True, "retryAfter": 60}, "", "60"))[2].get("flags") == ["requiresHardCaptcha"]
     assert len(classify(Resp(400, {"error": "e" * 5000}, "", None))[1]) < 400
 
     code, log = code_of(ok, amount="1.5")
     assert code == 0 and [m for m, *_ in log] == ["GET", "POST", "POST", "POST"]
     assert log[-1] == ("POST", "/api/core-faucet", {"address": _address(), "amount": 1.5, "capToken": "cap1"})
+    replay = Resp(200, {"txid": txid, "replay": True, "amount": 0.25}, "", None)
+    info = run(_address(), "1.5", False, _canned(replay, []))[2]
+    assert (info["requested_amount"], info["amount"]) == (1.5, 0.25) and "capToken" not in info
     code, log = code_of(ok, dry_run=True)
     assert code == 0 and [m for m, *_ in log] == ["GET"]
     assert code_of(Net("timeout"))[0] == 4 and code_of(Resp(429, {"error": "x"}, "", "30"))[0] == 3
